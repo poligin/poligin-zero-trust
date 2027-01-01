@@ -5,9 +5,8 @@
       "type": "stdio",
       "command": "python3",
       "args": [
-        "scripts/poligin_mcp_server.py"
-      ],
-      "cwd": "${PLUGIN_ROOT}"
+        "${PLUGIN_ROOT}/scripts/poligin_mcp_server.py"
+      ]
     }
   }
 }

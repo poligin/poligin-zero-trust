@@ -1,24 +1,30 @@
+---
+name: 'Poligin Zero-Trust PreToolUse Hook'
+description: 'Stateful multi-turn preToolUse governance hook for GitHub Copilot with session taint exfiltration defense, cumulative blast-radius budgets, chained/encoded shell analysis, and cross-platform path normalization.'
+tags: ['security', 'zero-trust', 'preToolUse', 'taint-tracking', 'mcp-governance']
+---
+
 # Poligin Zero-Trust `preToolUse` Hook
 
-GitHub Copilot `preToolUse` governance hook powered by **[Poligin](https://www.poligin.com)** ([https://github.com/poligin/poligin-zero-trust](https://github.com/poligin/poligin-zero-trust)).
+Stateful GitHub Copilot `preToolUse` governance hook powered by **[Poligin](https://www.poligin.com)** ([https://github.com/poligin/poligin-zero-trust](https://github.com/poligin/poligin-zero-trust)).
 
-## Dual-Mode Execution
+Emits GitHub Copilot's documented top-level JSON decision schema:
 
-1. **Standalone Local Mode (Default — `POLIGIN_GATEWAY_URL` unset):**
-   - Evaluates `.poligin/policy.json` (if present in the workspace) plus built-in Zero-Trust baseline rules **100% locally with zero network calls**.
-   - Normal reads, `src/` edits, and developer CLIs (`git`, `npm`, `pytest`, `go`) return `allow`.
-   - Edits to `.env*`, private keys (`*.pem`, `*id_rsa*`), `.github/workflows/*`, or destructive CLIs (`rm`, `terraform`, `kubectl`) return `ask` so the developer confirms before execution.
-2. **Enterprise Gateway Mode (Opt-In — `POLIGIN_GATEWAY_URL` set):**
-   - Evaluates centralized Okta OIDC / Microsoft Entra ID policies against `${POLIGIN_GATEWAY_URL}/api/v1/prompts/evaluate`.
-   - Defaults to `POLIGIN_FAIL_OPEN=true` unless `POLIGIN_FAIL_OPEN=false` is explicitly configured.
-   - Enforces `https://` for all non-loopback gateway hosts.
+```json
+{
+  "permissionDecision": "deny",
+  "permissionDecisionReason": "[Poligin Local:deny-tainted-secret-exfiltration] ..."
+}
+```
 
-## Path Resolution
+## Capabilities Beyond Stateless Regex Hooks
 
-- **Installed via Copilot Plugin (`copilot plugin install`):** `com.github.copilot/hooks/hooks.json` invokes `"${PLUGIN_ROOT}/scripts/poligin-guard.sh"` (and `.ps1` on Windows), resolving directly to the installed plugin root.
-- **Manual Repository Hook (`.github/hooks/`):** If copied manually into `.github/hooks/poligin-zero-trust/`, set `"cwd": "."` and `"bash": "bash .github/hooks/poligin-zero-trust/scripts/poligin-guard.sh"`.
+1. **Workspace-Relative Path Normalization (POSIX & Windows):** Normalizes absolute paths sent by Copilot's file tools against the hook event's `cwd` (`/repo/deploy/production/k8s.yaml` and `C:\repo\.github\workflows\ci.yml` resolve cleanly against relative `.poligin/policy.json` globs) and flags `outside_workspace` escapes.
+2. **Chained, Subshell & Encoded Command Unpacking:** Evaluates every command and file redirection across `&&`, `||`, `;`, `|`, `$(...)`, backticks, `xargs`, `find -exec`, `bash -c`, Base64 decode pipes, and PowerShell `-EncodedCommand` using strict `deny > ask > allow` precedence (tracking `cd <dir>` across chained segments).
+3. **Multi-Turn Session Taint Tracking:** Tags the session when sensitive files (`.env*`, keys, financial/PII data) are read and intercepts subsequent outbound upload/network sinks (`curl`, `wget`, `scp`, `nc`, `gh`).
+4. **Cumulative Session Blast-Radius Budgets:** Tracks `blast_cost` across turns against `max_blast_radius` to stop runaway destructive loops.
 
 ## Data & Privacy Disclosure
 
-- **When `POLIGIN_GATEWAY_URL` is unset:** Zero network requests are made; no tool data leaves your machine.
-- **When `POLIGIN_GATEWAY_URL` is set (`POLIGIN_SEND_TOOL_ARGS=false` default):** Raw file contents, patches, diffs, and shell command arguments are **never** transmitted—only `user`, `tenant`, `roles`, `groups`, normalized `action`, relative `resource` path (or base shell executable `shell:<name>`), and `"arguments": {}`.
+- **When `POLIGIN_GATEWAY_URL` is unset (Default):** Zero network requests are made; all evaluation runs locally on your machine.
+- **When `POLIGIN_GATEWAY_URL` is set (`POLIGIN_SEND_TOOL_ARGS=false` Default):** Raw file contents, diffs, and shell command flags/arguments are never sent—only normalized metadata (`action`, relative `resource` or `shell:<executable>`, `roles`, `groups`, and `"arguments": {}`).

@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Poligin Zero-Trust MCP Server (stdio) for GitHub Copilot.
 
-Works 100% standalone offline using the bundled local policy engine, and
+Works 100% standalone offline using the bundled stateful policy engine, and
 automatically bridges to an Enterprise Poligin Gateway when POLIGIN_GATEWAY_URL is set.
+
+Workspace Resolution Order (solves plugin-cache cwd isolation):
+1. Explicit `workspace_dir` tool argument when passed by the agent.
+2. `POLIGIN_WORKSPACE_DIR` / `POLIGIN_POLICY_FILE` environment variables.
+3. MCP `roots/list` client capability negotiation (`file://` POSIX & Windows roots).
+4. Process `cwd` (with an explicit safety guard refusing to pollute `PLUGIN_ROOT`).
 
 Website: https://www.poligin.com
 Repository: https://github.com/poligin/poligin-zero-trust
@@ -14,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -21,6 +28,7 @@ import urllib.request
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -28,42 +36,49 @@ from poligin_guard import is_loopback_host, validate_gateway_url  # noqa: E402
 from poligin_local_engine import (  # noqa: E402
     PRESET_POLICIES,
     evaluate_local,
+    load_session_state,
+    normalize_resource_path,
+    reset_session_state,
+    resolve_workspace_root,
     validate_policy_dict,
+    verify_audit_chain,
 )
 
 SERVER_INFO = {
     "name": "poligin-zero-trust",
-    "version": "1.0.0",
+    "version": "1.1.0",
+}
+
+WORKSPACE_DIR_PROP = {
+    "type": "string",
+    "description": "Optional repository workspace root path (auto-detected from MCP roots or cwd when omitted).",
 }
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "poligin_check_access",
         "description": (
-            "Evaluate whether an agent tool action on a target resource is ALLOWED, DENIED, "
-            "or REQUIRES_APPROVAL under local .poligin/policy.json rules or a connected Enterprise Poligin Gateway."
+            "Evaluate whether an agent tool action or shell command chain is ALLOWED, DENIED, "
+            "or REQUIRES_APPROVAL under workspace .poligin/policy.json, session taints, and blast-radius budgets."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "description": "Normalized action name (e.g. read_file, write_file, execute_command).",
+                    "description": "Action name (read_file, write_file, delete_file, execute_command, web_fetch).",
                 },
                 "resource": {
                     "type": "string",
-                    "description": "Target relative file path or shell:<executable> identifier.",
+                    "description": "Target file path (absolute or relative) or shell:<executable> / command string.",
                 },
-                "roles": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional caller roles to simulate.",
+                "command": {
+                    "type": "string",
+                    "description": "Optional full shell command string (e.g. 'cd deploy && rm -rf prod') when action=execute_command.",
                 },
-                "groups": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional Okta / Microsoft Entra ID groups to simulate.",
-                },
+                "roles": {"type": "array", "items": {"type": "string"}, "description": "Optional caller roles."},
+                "groups": {"type": "array", "items": {"type": "string"}, "description": "Optional Okta / Entra ID groups."},
+                "workspace_dir": WORKSPACE_DIR_PROP,
             },
             "required": ["action", "resource"],
         },
@@ -71,23 +86,50 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "poligin_explain_denial",
         "description": (
-            "Run a non-mutating Zero-Trust policy trace showing every rule evaluated, "
-            "priority order, skip reasons, and exact matching rule."
+            "Run a non-mutating Zero-Trust policy trace showing normalized paths, unpacked shell chains, "
+            "active session taints, blast-radius score, skipped rules, and the winning rule."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "Action to trace (e.g. write_file, execute_command)."},
-                "resource": {"type": "string", "description": "Target path or resource (e.g. .env, financial/payroll.json)."},
+                "action": {"type": "string", "description": "Action to trace (read_file, write_file, execute_command)."},
+                "resource": {"type": "string", "description": "Target file path or shell:<executable>."},
+                "command": {"type": "string", "description": "Optional full shell command string for chain analysis."},
                 "roles": {"type": "array", "items": {"type": "string"}},
                 "groups": {"type": "array", "items": {"type": "string"}},
+                "workspace_dir": WORKSPACE_DIR_PROP,
             },
             "required": ["action", "resource"],
         },
     },
     {
+        "name": "poligin_session_status",
+        "description": (
+            "Inspect active multi-turn session taints (SECRET, PII, FINANCIAL, UNTRUSTED_INPUT), "
+            "taint source files, cumulative blast-radius budget, and SHA-384 audit ledger integrity."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "Optional session identifier (default: 'default')."},
+                "workspace_dir": WORKSPACE_DIR_PROP,
+            },
+        },
+    },
+    {
+        "name": "poligin_reset_session",
+        "description": "Clear active session taints and reset the cumulative session blast-radius counter after human review.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "Optional session identifier (default: 'default')."},
+                "workspace_dir": WORKSPACE_DIR_PROP,
+            },
+        },
+    },
+    {
         "name": "poligin_validate_policy",
-        "description": "Validate a Poligin local policy JSON document (.poligin/policy.json) for schema and rule correctness.",
+        "description": "Validate a Poligin local policy JSON document (.poligin/policy.json), including strategies and AST conditions.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -101,7 +143,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "poligin_init_policy",
-        "description": "Generate a starter .poligin/policy.json guardrail template (standard, strict, or finance-readonly).",
+        "description": "Generate a starter .poligin/policy.json guardrail template (standard, strict, or finance-readonly) in the user's workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -112,15 +154,128 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "write_to_workspace": {
                     "type": "boolean",
-                    "description": "If true, writes .poligin/policy.json into the current workspace if none exists.",
+                    "description": "If true, writes .poligin/policy.json into the target workspace if none exists.",
                 },
+                "workspace_dir": WORKSPACE_DIR_PROP,
             },
         },
     },
 ]
 
 
-def query_remote_gateway(action: str, resource: str, roles: list[str], groups: list[str]) -> dict[str, Any] | None:
+class MCPWorkspaceSession:
+    """Tracks MCP client capabilities and negotiated workspace roots (`roots/list`)."""
+
+    def __init__(self) -> None:
+        self.client_supports_roots = False
+        self.discovered_roots: list[Path] = []
+        self._roots_queried = False
+        self._next_req_id = 1
+
+    def on_initialize(self, params: dict[str, Any]) -> None:
+        caps = params.get("capabilities")
+        if isinstance(caps, dict) and "roots" in caps:
+            self.client_supports_roots = True
+
+    def on_roots_changed(self) -> None:
+        self._roots_queried = False
+
+    @staticmethod
+    def _file_uri_to_path(uri: str) -> Path | None:
+        raw = uri.strip()
+        if not raw:
+            return None
+        if raw.startswith("file://"):
+            parsed = urllib.parse.urlsplit(raw)
+            p_str = urllib.parse.unquote(parsed.path or "")
+            if re.match(r"^/[A-Za-z]:/", p_str):
+                p_str = p_str[1:]
+            return Path(p_str) if p_str else None
+        return Path(raw)
+
+    def query_client_roots_if_supported(self) -> None:
+        if self._roots_queried or not self.client_supports_roots:
+            return
+        self._roots_queried = True
+        req_id = f"poligin-roots-{self._next_req_id}"
+        self._next_req_id += 1
+        send_message({"jsonrpc": "2.0", "id": req_id, "method": "roots/list", "params": {}})
+
+        while True:
+            raw_line = sys.stdin.readline()
+            if not raw_line:
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("id") == req_id:
+                res = msg.get("result")
+                if isinstance(res, dict) and isinstance(res.get("roots"), list):
+                    roots: list[Path] = []
+                    for entry in res["roots"]:
+                        if isinstance(entry, dict) and isinstance(entry.get("uri"), str):
+                            p = self._file_uri_to_path(entry["uri"])
+                            if p is not None:
+                                roots.append(p)
+                    self.discovered_roots = roots
+                break
+
+    def effective_workspace(self, explicit_workspace_dir: str | None) -> tuple[Path | None, str | None]:
+        """Resolve target workspace root while preventing writes into PLUGIN_ROOT cache."""
+        if explicit_workspace_dir and explicit_workspace_dir.strip():
+            return resolve_workspace_root(explicit_workspace_dir.strip()), None
+
+        env_ws = os.environ.get("POLIGIN_WORKSPACE_DIR", "").strip()
+        if env_ws:
+            candidate = Path(env_ws).expanduser()
+            try:
+                return candidate.resolve(), None
+            except OSError:
+                return candidate, None
+
+        env_pol = os.environ.get("POLIGIN_POLICY_FILE", "").strip()
+        if env_pol:
+            return resolve_workspace_root(None), None
+
+        # Prefer authoritative MCP client roots (`roots/list`) before falling back to process cwd
+        self.query_client_roots_if_supported()
+        if self.discovered_roots:
+            first = self.discovered_roots[0]
+            try:
+                return first.resolve(), None
+            except OSError:
+                return first, None
+
+        cwd = Path.cwd()
+        try:
+            resolved_cwd = cwd.resolve()
+        except OSError:
+            resolved_cwd = cwd
+
+        if resolved_cwd == PLUGIN_ROOT.resolve():
+            return (
+                None,
+                "MCP server process cwd is the installed plugin directory and the client did not provide MCP roots; "
+                "pass 'workspace_dir' pointing to the user's repository root.",
+            )
+        return resolved_cwd, None
+
+
+MCP_STATE = MCPWorkspaceSession()
+
+
+def query_remote_gateway(
+    action: str,
+    resource: str,
+    roles: list[str],
+    groups: list[str],
+) -> dict[str, Any] | None:
     raw_gw = os.environ.get("POLIGIN_GATEWAY_URL", "").strip()
     if not raw_gw:
         return None
@@ -176,15 +331,27 @@ def query_remote_gateway(action: str, resource: str, roles: list[str], groups: l
 
 
 def handle_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    ws_arg = str(args.get("workspace_dir") or "").strip() or None
+
     if name in ("poligin_check_access", "poligin_explain_denial"):
         action = str(args.get("action") or "").strip()
         resource = str(args.get("resource") or "").strip()
+        command_str = str(args.get("command") or "").strip() or None
         if not action or not resource:
             return True, json.dumps({"error": "Both 'action' and 'resource' are required."})
+        if action == "execute_command" and not command_str and not resource.startswith("shell:"):
+            command_str = resource
+
         roles = [str(r) for r in (args.get("roles") or [])]
         groups = [str(g) for g in (args.get("groups") or [])]
+        ws_dir, _ = MCP_STATE.effective_workspace(ws_arg)
+        norm_res = (
+            normalize_resource_path(resource, workspace_dir=ws_dir, fallback=resource)[0]
+            if ws_dir and action != "execute_command"
+            else resource
+        )
 
-        remote = query_remote_gateway(action, resource, roles, groups)
+        remote = query_remote_gateway(action, norm_res, roles, groups)
         if remote and "allowed" in remote:
             if name == "poligin_check_access":
                 summary = {
@@ -197,12 +364,47 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
                 return False, json.dumps(summary, indent=2)
             return False, json.dumps(remote, indent=2)
 
-        local_res = evaluate_local(action=action, resource=resource, roles=roles, groups=groups)
+        local_res = evaluate_local(
+            action=action,
+            resource=resource,
+            roles=roles,
+            groups=groups,
+            workspace_dir=ws_dir,
+            command_str=command_str,
+            mutate_session=False,  # Diagnostic MCP checks never mutate live session state
+        )
         if remote and "gateway_unreachable" in remote:
             local_res["gateway_note"] = remote["gateway_unreachable"]
         if name == "poligin_check_access":
             local_res = {k: v for k, v in local_res.items() if k != "trace"}
         return False, json.dumps(local_res, indent=2)
+
+    if name == "poligin_session_status":
+        ws_dir, ws_err = MCP_STATE.effective_workspace(ws_arg)
+        target_ws = ws_dir or Path.cwd()
+        sid = str(args.get("session_id") or "default").strip() or "default"
+        state = load_session_state(target_ws, session_id=sid)
+        audit = verify_audit_chain(target_ws)
+        out: dict[str, Any] = {
+            "workspace": str(target_ws),
+            "session_id": state["session_id"],
+            "active_taints": state["taints"],
+            "taint_sources": state["taint_sources"],
+            "blast_radius": state["blast_radius"],
+            "turn_count": state["turn_count"],
+            "audit_chain": audit,
+        }
+        if ws_err:
+            out["workspace_note"] = ws_err
+        return False, json.dumps(out, indent=2)
+
+    if name == "poligin_reset_session":
+        ws_dir, ws_err = MCP_STATE.effective_workspace(ws_arg)
+        if ws_err and ws_dir is None:
+            return True, json.dumps({"error": ws_err}, indent=2)
+        sid = str(args.get("session_id") or "default").strip() or "default"
+        cleared = reset_session_state(ws_dir, session_id=sid)
+        return False, json.dumps({"status": "reset", "session": cleared}, indent=2)
 
     if name == "poligin_validate_policy":
         raw_json = str(args.get("policy_json") or "")
@@ -219,11 +421,16 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
         rendered = json.dumps(template, indent=2)
         wrote_path = None
         if bool(args.get("write_to_workspace", False)):
-            dest = Path.cwd() / ".poligin" / "policy.json"
+            ws_dir, ws_err = MCP_STATE.effective_workspace(ws_arg)
+            if ws_err or ws_dir is None:
+                return True, json.dumps({"error": ws_err or "Unable to resolve workspace_dir", "policy": template}, indent=2)
+            dest = ws_dir / ".poligin" / "policy.json"
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(rendered + "\n", encoding="utf-8")
                 wrote_path = str(dest)
+            else:
+                wrote_path = f"{dest} (already exists; not overwritten)"
         out = {
             "preset": preset,
             "written_to": wrote_path,
@@ -240,7 +447,10 @@ def send_message(msg: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    for raw_line in sys.stdin:
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            break
         line = raw_line.strip()
         if not line:
             continue
@@ -254,19 +464,22 @@ def main() -> int:
         method = req.get("method", "")
         msg_id = req.get("id")
 
-        # JSON-RPC notifications have no id
         if msg_id is None:
+            if method == "notifications/roots/list_changed":
+                MCP_STATE.on_roots_changed()
             continue
 
         if method == "initialize":
             params = req.get("params") or {}
-            client_proto = params.get("protocolVersion") or "2024-11-05"
+            if isinstance(params, dict):
+                MCP_STATE.on_initialize(params)
+            client_proto = params.get("protocolVersion") if isinstance(params, dict) else None
             send_message(
                 {
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "protocolVersion": client_proto,
+                        "protocolVersion": client_proto or "2024-11-05",
                         "capabilities": {"tools": {}},
                         "serverInfo": SERVER_INFO,
                     },

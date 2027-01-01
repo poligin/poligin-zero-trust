@@ -1,19 +1,12 @@
 #!/usr/bin/env bash
-# Poligin Zero-Trust PreToolUse Hook for GitHub Copilot (VS Code, Copilot CLI, Coding Agent)
+# Poligin Zero-Trust PreToolUse Hook for GitHub Copilot (Copilot CLI, VS Code, Coding Agent)
 # Website: https://www.poligin.com | GitHub: https://github.com/poligin/poligin-zero-trust
-#
-# Dual-Mode Execution:
-# - Default (Standalone Local Mode): Evaluates workspace .poligin/policy.json + Zero-Trust
-#   baseline guardrails locally with ZERO network calls (allows normal coding, prompts "ask"
-#   before modifying secrets/CI workflows or running destructive CLI commands).
-# - Enterprise Gateway Mode (when POLIGIN_GATEWAY_URL is set): Evaluates Okta / Entra ID RBAC,
-#   intent risk, and HITL policies via your Poligin MCP Gateway with strict data minimization.
 
 set -uo pipefail
 
 if [[ "${POLIGIN_MODE:-}" == "off" ]]; then
   cat >/dev/null || true
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Poligin hook disabled (POLIGIN_MODE=off)"}}\n'
+  printf '{"permissionDecision":"allow","permissionDecisionReason":"Poligin hook disabled (POLIGIN_MODE=off)"}\n'
   exit 0
 fi
 
@@ -25,14 +18,18 @@ is_fail_closed() {
   [[ "${val}" == "false" || "${val}" == "0" || "${val}" == "no" ]]
 }
 
-if ! command -v python3 >/dev/null 2>&1; then
-  cat >/dev/null || true
-  if is_fail_closed; then
-    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Poligin hook requires python3 when POLIGIN_FAIL_OPEN=false"}}\n'
-  else
-    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Poligin hook skipped: python3 not found (POLIGIN_FAIL_OPEN=true)"}}\n'
-  fi
-  exit 0
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 "${SCRIPT_DIR}/poligin_guard.py"
 fi
 
-exec python3 "${SCRIPT_DIR}/poligin_guard.py"
+if command -v python >/dev/null 2>&1; then
+  exec python "${SCRIPT_DIR}/poligin_guard.py"
+fi
+
+cat >/dev/null || true
+if is_fail_closed; then
+  printf '{"permissionDecision":"deny","permissionDecisionReason":"Poligin hook requires python3 when POLIGIN_FAIL_OPEN=false"}\n'
+else
+  printf '{"permissionDecision":"allow","permissionDecisionReason":"Poligin hook skipped: python3 not found (POLIGIN_FAIL_OPEN=true)"}\n'
+fi
+exit 0
